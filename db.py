@@ -143,6 +143,13 @@ def title_seen_elsewhere(category: str, title: str, article_no: str) -> bool:
         ).fetchone()
         return row is not None
 
+def seen_titles(category: str) -> List[str]:
+    with connect() as c:
+        rows = c.execute(
+            "SELECT title FROM seen_articles WHERE category=? AND title<>''", (category,)
+        ).fetchall()
+        return [r["title"] for r in rows]
+
 def trim_old(category: str, keep: int = 500):
     """카테고리당 최신 keep개만 유지."""
     with connect() as c:

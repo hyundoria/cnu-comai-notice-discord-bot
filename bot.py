@@ -8,6 +8,7 @@ import traceback
 from datetime import date, datetime, time as dtime, timedelta, timezone
 import aiohttp
 import db
+import contests
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 import discord
@@ -33,6 +34,10 @@ CRAWL_TIMEOUT_SEC = 420   # 크롤 주기 전체 상한
 # 학교 사이트 야간 점검에 울리지 않도록 크롤 주기보다 넉넉하게 둔다.
 STALE_ALERT_MIN = 180
 CYBER_STALE_MIN = 26 * 60   # 사이버캠퍼스는 하루 두 번만 돌므로 하루+여유
+# 공모전: 하루 한 번 아침에 IT·SW·AI 공모전만 골라 소유자 DM으로 (사용자 지정 시각)
+CONTEST_TIMES = [dtime(10, 0, tzinfo=KST)]
+CONTEST_SRC = "공모전"
+CONTEST_KEEP = 3000   # 몇 달씩 걸려 있는 공모전이 기록에서 밀려나 다시 '새 글'로 뜨지 않도록 넉넉히
 CRAWL_LOOP = "크롤 주기"   # 주기 전체가 끝까지 돌았는지(행 감지용)
 CYBER_SRC = "사이버캠퍼스"            # /상태용: 로그인~수집 전체의 성공 여부
 CYBER_NOTICE = "사이버캠퍼스 공지"     # 알림 카테고리(본 글 기록·통계)
@@ -594,6 +599,64 @@ async def _before_cyber_crawl():
     if any(db.is_baseline_empty(c) for c in (CYBER_NOTICE, CYBER_REPORT)):
         await _cyber_once()
 
+# ---------- 공모전 루프 (매일 아침) ----------
+
+def contest_embed(g):
+    links = " · ".join(f"[{name}]({url})" for name, url in g['links'])
+    embed = discord.Embed(title=f"🏆 {g['title']}"[:256], url=g['links'][0][1], color=0xF1C40F,
+                          description=f"**{g['host']}**" if g['host'] else None)
+    for name, value in (("기간", g['period']), ("분야", g['fields']), ("올라온 곳", links)):
+        if value:
+            embed.add_field(name=name, value=value[:1024], inline=name != "올라온 곳")
+    return embed
+
+async def _contest_once():
+    async with aiohttp.ClientSession() as session:
+        found, errors = await contests.fetch_all(session)
+    failed = "; ".join(f"{contests.SITE_NAMES[s]}: {e}" for s, e in errors.items())
+    if failed:
+        print(f"공모전 사이트 실패: {failed}")
+    if not found:
+        db.record_crawl(CONTEST_SRC, False, failed)
+        return
+    db.record_crawl(CONTEST_SRC, True)
+    if failed:   # 일부 사이트만 실패: 나머지로 알림은 보내고 /상태에 실패 사유를 남긴다
+        db.record_crawl(CONTEST_SRC, False, f"일부 사이트 실패 — {failed}")
+
+    # 같은 사이트 안의 id만 고유하므로 사이트 이름을 붙여 기록한다.
+    items = list({f"{i['site']}:{i['id']}": dict(i, id=f"{i['site']}:{i['id']}")
+                  for v in found.values() for i in v}.values())
+    if db.is_baseline_empty(CONTEST_SRC):
+        db.mark_seen(CONTEST_SRC, [{'id': '_baseline', 'title': ''}, *items])
+        return
+    new_ids = db.filter_new(CONTEST_SRC, [i['id'] for i in items])
+    new = [i for i in items if i['id'] in new_ids]
+    # 다른 사이트에서 이미 본 공모전은 제목 비교로 거른다(기록 전에 읽어야 이번 항목끼리 섞이지 않는다).
+    groups = contests.group_new([i for i in new if contests.is_it_contest(i)], db.seen_titles(CONTEST_SRC))
+    db.mark_seen(CONTEST_SRC, new)
+    db.trim_old(CONTEST_SRC, keep=CONTEST_KEEP)
+    for g in groups:
+        db.log_notification(CONTEST_SRC, g['links'][0][1], 0, await _notify_owner(embed=contest_embed(g)))
+
+@tasks.loop(time=CONTEST_TIMES)
+async def contest_crawl():
+    try:
+        await asyncio.wait_for(_contest_once(), timeout=CRAWL_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        db.record_crawl(CONTEST_SRC, False, f"{CRAWL_TIMEOUT_SEC}초 시간 초과")
+    except Exception as e:
+        print(f"⚠️ contest_crawl 실패: {e!r}")
+        traceback.print_exc()
+        db.record_crawl(CONTEST_SRC, False, repr(e))
+
+@contest_crawl.before_loop
+async def _before_contest_crawl():
+    await client.wait_until_ready()
+    # 기준선이 없으면 첫 아침 실행에서 기존 공모전이 전부 '새 글'이 되지 않고 기준선으로만 묻힌다.
+    # 그 사이 올라온 것을 놓치지 않도록 처음 한 번만 바로 잡아 둔다.
+    if db.is_baseline_empty(CONTEST_SRC):
+        await contest_crawl()
+
 # ---------- 이상 감지 루프 ----------
 
 # 디스코드엔 초록불인데 크롤만 조용히 멈추는 경우(예: PID 고갈로 인한 행)를 잡기 위한 것.
@@ -602,10 +665,10 @@ _started_at = datetime.now(timezone.utc)
 _alerted = set()   # 이미 알린 소스(복구되면 빠진다)
 
 def _monitored_sources():
-    return [CRAWL_LOOP, *CATEGORIES, WITH_SRC, CYBER_SRC]
+    return [CRAWL_LOOP, *CATEGORIES, WITH_SRC, CYBER_SRC, CONTEST_SRC]
 
 def _stale_limit(src):
-    return CYBER_STALE_MIN if src == CYBER_SRC else STALE_ALERT_MIN
+    return CYBER_STALE_MIN if src in (CYBER_SRC, CONTEST_SRC) else STALE_ALERT_MIN
 
 def _stale_sources(statuses):
     """소스별 기준 시간 동안 성공이 없는 소스 목록. 재시작 직후 오탐을 막으려 기동 시각도 기준에 넣는다."""
@@ -703,9 +766,10 @@ async def status_cmd(interaction: discord.Interaction):
     embed = discord.Embed(
         title="🩺 봇 상태",
         description=(f"기동 {discord.utils.format_dt(_started_at, 'R')} · 서버 {len(client.guilds)}개\n"
-                     f"{STALE_ALERT_MIN // 60}시간(사이버캠퍼스는 {CYBER_STALE_MIN // 60}시간) 넘게 성공이 없으면 ⚠️로 표시합니다."
-                     + (f"\n사이버캠퍼스 다음 확인 {discord.utils.format_dt(cyber_crawl.next_iteration, 'R')}"
-                        if cyber_crawl.next_iteration else "")),
+                     f"{STALE_ALERT_MIN // 60}시간(사이버캠퍼스·공모전은 {CYBER_STALE_MIN // 60}시간) 넘게 성공이 없으면 ⚠️로 표시합니다."
+                     + "".join(f"\n{name} 다음 확인 {discord.utils.format_dt(lp.next_iteration, 'R')}"
+                               for name, lp in (("사이버캠퍼스", cyber_crawl), ("공모전", contest_crawl))
+                               if lp.next_iteration)),
         color=0xE67E22 if stale else 0x2ECC71,
     )
     for src in _monitored_sources():
@@ -847,7 +911,8 @@ async def probe_cmd(interaction: discord.Interaction):
                 ok, detail = False, detail + "\n⛔ 비밀번호 오류로 로그인 중단됨 (`.env` 수정 후 재시작 필요)"
         embed.add_field(name=f"{'✅' if ok else '❌'} {name}", value=detail, inline=False)
 
-    loops = {"공지 크롤": crawl, "사이버캠퍼스": cyber_crawl, "마감 알림": deadline_reminder, "이상 감지": health_check}
+    loops = {"공지 크롤": crawl, "사이버캠퍼스": cyber_crawl, "공모전": contest_crawl,
+             "마감 알림": deadline_reminder, "이상 감지": health_check}
     lines = [f"디스코드 지연 {round(client.latency * 1000)}ms",
              "루프 " + " · ".join(f"{'✅' if lp.is_running() else '❌'}{n}" for n, lp in loops.items())]
     procs = _proc_counts()
@@ -963,6 +1028,8 @@ async def on_ready():
         health_check.start()
     if not cyber_crawl.is_running():
         cyber_crawl.start()
+    if not contest_crawl.is_running():
+        contest_crawl.start()
 
 @client.event
 async def on_guild_join(guild: discord.Guild):
